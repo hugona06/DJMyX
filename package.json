@@ -1,0 +1,14 @@
+{
+  "name": "djmyx",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:engine": "npm --workspace=@djmyx/audio-engine run build",
+    "dev:web": "npm --workspace=@djmyx/web run dev",
+    "build:web": "npm --workspace=@djmyx/web run build"
+  }
+}

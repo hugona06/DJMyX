@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 56" fill="none">
+  <circle cx="28" cy="28" r="22" fill="#181818" stroke="#1ed760" stroke-width="2.5" />
+  <circle cx="28" cy="28" r="14" stroke="#2e2e2e" stroke-width="1.5" />
+  <circle cx="28" cy="28" r="5" fill="#1ed760" />
+  <text x="60" y="38" font-family="&#39;Plus Jakarta Sans&#39;, system-ui, sans-serif" font-size="31" font-weight="800" letter-spacing="-0.04em">
+    <tspan fill="#ffffff">DJ</tspan><tspan fill="#1ed760">My</tspan><tspan fill="#ffffff">x</tspan>
+  </text>
+</svg>
