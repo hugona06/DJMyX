@@ -1,6 +1,6 @@
 export type DeckId = "A" | "B";
 
-export type SeparationMode = "full" | "mid-side" | "stems";
+export type SeparationMode = "full" | "mid-side" | "ai-2stems" | "stems";
 
 export type StemName =
   | "full"
@@ -11,8 +11,6 @@ export type StemName =
   | "guitar"
   | "piano"
   | "other";
-
-export type StemBuffers = Partial<Record<StemName, AudioBuffer>>;
 
 export interface EqualizerState {
   low: number;
@@ -25,6 +23,8 @@ export interface StemChannelState {
   muted: boolean;
   solo: boolean;
 }
+
+export type StemBuffers = Partial<Record<StemName, AudioBuffer>>;
 
 export interface DeckSnapshot {
   id: DeckId;

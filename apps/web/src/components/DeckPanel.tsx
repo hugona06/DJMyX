@@ -3,33 +3,67 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type CSSProperties,
   type DragEvent,
-  type MouseEvent,
 } from "react";
 import {
   AlertTriangle,
+  KeyRound,
+  Mic,
+  Music,
   Pause,
   Play,
   Radio,
   RefreshCw,
   RotateCcw,
   Search,
+  Sparkles,
   Square,
   Upload,
   Volume2,
+  X,
 } from "lucide-react";
-import type { DeckId, MixerEngine, SeparationMode } from "@djmyx/audio-engine";
+import type {
+  DeckId,
+  MixerEngine,
+  SeparationMode,
+  StemName,
+} from "@djmyx/audio-engine";
 import { detectAudioBpm } from "../services/bpmDetector";
-import { searchAudiusTracks, type AudiusTrack } from "../services/audiusApi";
+import { searchAudiusTracks } from "../services/audiusApi";
+import {
+  getSavedJamendoClientId,
+  saveJamendoClientId,
+  searchJamendoTracks,
+} from "../services/jamendoApi";
+import { separateTwoStemsInBrowser } from "../services/aiStemsSeparator";
 import { DetentSlider } from "./DetentSlider";
+import { WaveformView } from "./WaveformView";
 
 interface DeckPanelProps {
   deckId: DeckId;
+  accentColor: string;
   mixer: MixerEngine;
   otherDeckBpm: number | null;
   onBpmUpdated: (deckId: DeckId, bpm: number | null) => void;
   onSyncRequested: (targetDeckId: DeckId) => void;
   onOpenProModal: () => void;
+}
+
+type CatalogProvider = "audius" | "jamendo";
+
+interface UnifiedCatalogTrack {
+  id: string;
+  title: string;
+  artist: string;
+  streamUrl: string;
+  badge: string;
+}
+
+interface StemUiState {
+  gain: number;
+  muted: boolean;
+  solo: boolean;
 }
 
 function formatTime(seconds: number): string {
@@ -41,6 +75,7 @@ function formatTime(seconds: number): string {
 
 export function DeckPanel({
   deckId,
+  accentColor,
   mixer,
   otherDeckBpm,
   onBpmUpdated,
@@ -49,8 +84,8 @@ export function DeckPanel({
 }: DeckPanelProps) {
   const deck = mixer.getDeck(deckId);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const currentBufferRef = useRef<AudioBuffer | null>(null);
 
+  const [currentBuffer, setCurrentBuffer] = useState<AudioBuffer | null>(null);
   const [trackTitle, setTrackTitle] = useState<string>(
     "Arrastra una pista o selecciona un archivo",
   );
@@ -59,12 +94,28 @@ export function DeckPanel({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [mode, setMode] = useState<SeparationMode>("full");
+  const [isSeparatingStems, setIsSeparatingStems] = useState<boolean>(false);
+  const [separationProgress, setSeparationProgress] = useState<number>(0);
+  const [vocalsState, setVocalsState] = useState<StemUiState>({
+    gain: 1,
+    muted: false,
+    solo: false,
+  });
+  const [instState, setInstState] = useState<StemUiState>({
+    gain: 1,
+    muted: false,
+    solo: false,
+  });
+
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(0);
   const [baseBpm, setBaseBpm] = useState<number | null>(null);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [volume, setVolume] = useState<number>(1);
+  const [hotCues, setHotCues] = useState<
+    [number | null, number | null, number | null]
+  >([null, null, null]);
 
   const [midGain, setMidGain] = useState<number>(1);
   const [sideGain, setSideGain] = useState<number>(1);
@@ -73,8 +124,13 @@ export function DeckPanel({
   const [eqHigh, setEqHigh] = useState<number>(0);
 
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const [catalogProvider, setCatalogProvider] =
+    useState<CatalogProvider>("audius");
+  const [jamendoClientId, setJamendoClientId] = useState<string>(() =>
+    getSavedJamendoClientId(),
+  );
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [searchResults, setSearchResults] = useState<AudiusTrack[]>([]);
+  const [searchResults, setSearchResults] = useState<UnifiedCatalogTrack[]>([]);
   const [isSearching, setIsSearching] = useState<boolean>(false);
 
   const hasWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
@@ -91,22 +147,27 @@ export function DeckPanel({
     return () => cancelAnimationFrame(frameId);
   }, [deck]);
 
-  const applyBufferToDeck = async (
-    buffer: AudioBuffer,
-    title: string,
-    targetMode: SeparationMode,
-  ) => {
-    const detectedBpm = await detectAudioBpm(buffer);
-    currentBufferRef.current = buffer;
-
-    deck.loadBuffers({ full: buffer }, targetMode, detectedBpm);
-    deck.setPlaybackRate(1);
+  const syncDeckParameters = (rate: number) => {
+    deck.setPlaybackRate(rate);
     deck.setVolume(volume);
     deck.setEqualizer("low", eqLow);
     deck.setEqualizer("mid", eqMid);
     deck.setEqualizer("high", eqHigh);
     deck.setMidGain(midGain);
     deck.setSideGain(sideGain);
+  };
+
+  const applyBufferToDeck = async (buffer: AudioBuffer, title: string) => {
+    const detectedBpm = await detectAudioBpm(buffer);
+    setCurrentBuffer(buffer);
+    setHotCues([null, null, null]);
+    setMode("full");
+    setVocalsState({ gain: 1, muted: false, solo: false });
+    setInstState({ gain: 1, muted: false, solo: false });
+    setSeparationProgress(0);
+
+    deck.loadBuffers({ full: buffer }, "full", detectedBpm);
+    syncDeckParameters(1);
 
     setTrackTitle(title);
     setHasTrack(true);
@@ -125,7 +186,7 @@ export function DeckPanel({
       await mixer.resume();
       const buffer = await mixer.decodeAudioFile(file);
       const cleanName = file.name.replace(/\.[^/.]+$/, "");
-      await applyBufferToDeck(buffer, cleanName, mode);
+      await applyBufferToDeck(buffer, cleanName);
     } catch {
       setErrorMessage("No se pudo decodificar el archivo de audio.");
     } finally {
@@ -148,21 +209,54 @@ export function DeckPanel({
     }
   };
 
-  const handleAudiusSearch = async () => {
+  const handleCatalogSearch = async () => {
     if (!searchQuery.trim()) return;
     setIsSearching(true);
     setErrorMessage(null);
     try {
-      const results = await searchAudiusTracks(searchQuery);
-      setSearchResults(results);
-    } catch {
-      setErrorMessage("Error al buscar pistas gratuitas en Audius.");
+      if (catalogProvider === "audius") {
+        const tracks = await searchAudiusTracks(searchQuery);
+        setSearchResults(
+          tracks.map((track) => ({
+            id: track.id,
+            title: track.title,
+            artist: track.artist,
+            streamUrl: track.streamUrl,
+            badge: "Audius",
+          })),
+        );
+      } else {
+        if (!jamendoClientId.trim()) {
+          setErrorMessage(
+            "Introduce tu Client ID gratuito de Jamendo para buscar en su catálogo CC.",
+          );
+          setIsSearching(false);
+          return;
+        }
+        saveJamendoClientId(jamendoClientId);
+        const tracks = await searchJamendoTracks(searchQuery, jamendoClientId);
+        setSearchResults(
+          tracks.map((track) => ({
+            id: track.id,
+            title: track.title,
+            artist: track.artist,
+            streamUrl: track.streamUrl,
+            badge: track.license,
+          })),
+        );
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : "Error al buscar pistas en el catálogo seleccionado.",
+      );
     } finally {
       setIsSearching(false);
     }
   };
 
-  const handleLoadAudiusTrack = async (track: AudiusTrack) => {
+  const handleLoadCatalogTrack = async (track: UnifiedCatalogTrack) => {
     setErrorMessage(null);
     setIsLoading(true);
     try {
@@ -173,38 +267,120 @@ export function DeckPanel({
       }
       const blob = await response.blob();
       const buffer = await mixer.decodeAudioFile(blob);
-      await applyBufferToDeck(buffer, `${track.artist} — ${track.title}`, mode);
+      await applyBufferToDeck(buffer, `${track.artist} — ${track.title}`);
       setSearchOpen(false);
     } catch {
-      setErrorMessage("No se pudo descargar el flujo de audio de Audius.");
+      setErrorMessage("No se pudo descargar el flujo de audio seleccionado.");
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleModeChange = (nextMode: SeparationMode) => {
+  const handleModeChange = async (nextMode: SeparationMode) => {
     if (nextMode === "stems") {
       onOpenProModal();
       return;
     }
+
+    if (nextMode === "ai-2stems") {
+      if (!currentBuffer) {
+        setErrorMessage(
+          "Carga primero una pista para separar Voz e Instrumental.",
+        );
+        return;
+      }
+      if (isSeparatingStems) return;
+
+      setErrorMessage(null);
+      setMode("ai-2stems");
+      setIsSeparatingStems(true);
+      setSeparationProgress(0);
+
+      try {
+        const separated = await separateTwoStemsInBrowser(
+          mixer.getContext(),
+          currentBuffer,
+          (percent) => setSeparationProgress(percent),
+        );
+
+        const wasPlaying = deck.getSnapshot().isPlaying;
+        const savedPosition = deck.getCurrentTime();
+
+        deck.loadBuffers(
+          { vocals: separated.vocals, instrumental: separated.instrumental },
+          "ai-2stems",
+          baseBpm,
+        );
+        syncDeckParameters(playbackRate);
+        setVocalsState({ gain: 1, muted: false, solo: false });
+        setInstState({ gain: 1, muted: false, solo: false });
+
+        deck.seek(savedPosition);
+        if (wasPlaying) {
+          deck.play();
+        }
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : "No se pudieron separar los 2 stems en este navegador.",
+        );
+        setMode("full");
+      } finally {
+        setIsSeparatingStems(false);
+      }
+      return;
+    }
+
     setMode(nextMode);
-    const buffer = currentBufferRef.current;
-    if (!buffer) return;
+    if (!currentBuffer) return;
 
     const wasPlaying = deck.getSnapshot().isPlaying;
     const savedPosition = deck.getCurrentTime();
-    deck.loadBuffers({ full: buffer }, nextMode, baseBpm);
-    deck.setPlaybackRate(playbackRate);
-    deck.setVolume(volume);
-    deck.setEqualizer("low", eqLow);
-    deck.setEqualizer("mid", eqMid);
-    deck.setEqualizer("high", eqHigh);
-    deck.setMidGain(midGain);
-    deck.setSideGain(sideGain);
+    deck.loadBuffers({ full: currentBuffer }, nextMode, baseBpm);
+    syncDeckParameters(playbackRate);
     deck.seek(savedPosition);
     if (wasPlaying) {
       deck.play();
     }
+  };
+
+  const handleStemGainChange = (stem: StemName, val: number) => {
+    deck.setStemGain(stem, val);
+    if (stem === "vocals") {
+      setVocalsState((prev) => ({ ...prev, gain: val }));
+    } else if (stem === "instrumental") {
+      setInstState((prev) => ({ ...prev, gain: val }));
+    }
+  };
+
+  const handleStemMuteToggle = (stem: StemName) => {
+    deck.toggleStemMute(stem);
+    const snap = deck.getSnapshot().stems[stem];
+    if (!snap) return;
+    if (stem === "vocals") {
+      setVocalsState({ gain: snap.gain, muted: snap.muted, solo: snap.solo });
+    } else if (stem === "instrumental") {
+      setInstState({ gain: snap.gain, muted: snap.muted, solo: snap.solo });
+    }
+  };
+
+  const handleStemSoloToggle = (stem: StemName) => {
+    deck.toggleStemSolo(stem);
+    const snap = deck.getSnapshot();
+    const v = snap.stems.vocals;
+    const i = snap.stems.instrumental;
+    if (v) setVocalsState({ gain: v.gain, muted: v.muted, solo: v.solo });
+    if (i) setInstState({ gain: i.gain, muted: i.muted, solo: i.solo });
+  };
+
+  const handleTwoStemPreset = (preset: "acapella" | "karaoke" | "both") => {
+    const vGain = preset === "karaoke" ? 0 : 1;
+    const iGain = preset === "acapella" ? 0 : 1;
+    deck.setStemGain("vocals", vGain);
+    deck.setStemGain("instrumental", iGain);
+    setVocalsState((prev) => ({ ...prev, gain: vGain }));
+    setInstState((prev) => ({ ...prev, gain: iGain }));
   };
 
   const handlePlayPause = async () => {
@@ -224,16 +400,46 @@ export function DeckPanel({
     setCurrentTime(0);
   };
 
-  const handleProgressClick = (event: MouseEvent<HTMLDivElement>) => {
+  const handleWaveformSeek = (targetTime: number) => {
     if (duration <= 0) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(
-      0,
-      Math.min(1, (event.clientX - rect.left) / rect.width),
-    );
-    const targetTime = ratio * duration;
     deck.seek(targetTime);
     setCurrentTime(targetTime);
+  };
+
+  const handleHotCueTrigger = async (index: 0 | 1 | 2) => {
+    if (duration <= 0) return;
+    const existingCue = hotCues[index];
+    if (existingCue === null) {
+      const capturedTime = deck.getCurrentTime();
+      setHotCues((prev) => {
+        const next: [number | null, number | null, number | null] = [...prev];
+        next[index] = capturedTime;
+        return next;
+      });
+      return;
+    }
+
+    await mixer.resume();
+    deck.seek(existingCue);
+    setCurrentTime(existingCue);
+    if (!deck.getSnapshot().isPlaying) {
+      deck.play();
+      setIsPlaying(true);
+    }
+  };
+
+  const handleClearHotCue = (index: 0 | 1 | 2) => {
+    setHotCues((prev) => {
+      const next: [number | null, number | null, number | null] = [...prev];
+      next[index] = null;
+      return next;
+    });
+  };
+
+  const handlePhaseNudge = (deltaSeconds: number) => {
+    if (duration <= 0) return;
+    deck.nudge(deltaSeconds);
+    setCurrentTime(deck.getCurrentTime());
   };
 
   const handleRateChange = (nextRate: number) => {
@@ -247,11 +453,11 @@ export function DeckPanel({
   };
 
   const effectiveBpm = baseBpm ? (baseBpm * playbackRate).toFixed(1) : "--.-";
-  const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
 
   return (
     <section
       className={`deck-panel deck-${deckId.toLowerCase()}`}
+      style={{ "--deck-accent": accentColor } as CSSProperties}
       onDragOver={(event) => event.preventDefault()}
       onDrop={handleDrop}
     >
@@ -314,7 +520,7 @@ export function DeckPanel({
               disabled={isLoading}
             >
               <Radio size={14} />
-              Catálogo Audius
+              Catálogo Gratis
             </button>
           </div>
         </div>
@@ -322,36 +528,89 @@ export function DeckPanel({
 
       {searchOpen && (
         <div className="audius-drawer">
+          <div className="provider-tabs">
+            <button
+              type="button"
+              className={
+                catalogProvider === "audius"
+                  ? "provider-tab active"
+                  : "provider-tab"
+              }
+              onClick={() => {
+                setCatalogProvider("audius");
+                setSearchResults([]);
+                setErrorMessage(null);
+              }}
+            >
+              Audius (Sin clave)
+            </button>
+            <button
+              type="button"
+              className={
+                catalogProvider === "jamendo"
+                  ? "provider-tab active"
+                  : "provider-tab"
+              }
+              onClick={() => {
+                setCatalogProvider("jamendo");
+                setSearchResults([]);
+                setErrorMessage(null);
+              }}
+            >
+              Jamendo (Creative Commons)
+            </button>
+          </div>
+
+          {catalogProvider === "jamendo" && (
+            <div className="jamendo-key-row">
+              <KeyRound size={14} />
+              <input
+                type="text"
+                placeholder="Client ID gratuito de devportal.jamendo.com"
+                value={jamendoClientId}
+                onChange={(event) => setJamendoClientId(event.target.value)}
+              />
+            </div>
+          )}
+
           <div className="search-row">
             <Search size={15} className="search-icon" />
             <input
               type="text"
-              placeholder="Buscar música libre en Audius..."
+              placeholder={
+                catalogProvider === "audius"
+                  ? "Buscar pistas libres en Audius..."
+                  : "Buscar música Creative Commons en Jamendo..."
+              }
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter") void handleAudiusSearch();
+                if (event.key === "Enter") void handleCatalogSearch();
               }}
             />
             <button
               type="button"
-              className="spotify-pill compact"
-              onClick={() => void handleAudiusSearch()}
+              className="deck-accent-pill compact"
+              onClick={() => void handleCatalogSearch()}
             >
               Buscar
             </button>
           </div>
+
           {isSearching && (
-            <p className="status-hint">Consultando catálogo gratuito...</p>
+            <p className="status-hint">Consultando catálogo...</p>
           )}
           <ul className="search-results">
             {searchResults.map((track) => (
-              <li key={track.id}>
+              <li key={`${catalogProvider}-${track.id}`}>
                 <button
                   type="button"
-                  onClick={() => void handleLoadAudiusTrack(track)}
+                  onClick={() => void handleLoadCatalogTrack(track)}
                 >
-                  <span className="result-title">{track.title}</span>
+                  <div className="result-top">
+                    <span className="result-title">{track.title}</span>
+                    <span className="result-badge">{track.badge}</span>
+                  </div>
                   <span className="result-artist">{track.artist}</span>
                 </button>
               </li>
@@ -362,56 +621,108 @@ export function DeckPanel({
 
       {errorMessage && <p className="error-banner">{errorMessage}</p>}
 
-      <div className="scrubber-block">
-        <span className="mono-time">{formatTime(currentTime)}</span>
-        <div
-          className="scrubber-track"
-          onClick={handleProgressClick}
-          role="slider"
-          aria-label={`Progreso Deck ${deckId}`}
-          aria-valuenow={Math.round(currentTime)}
-        >
-          <div
-            className="scrubber-fill"
-            style={{ width: `${progressPercent}%` }}
-          >
-            <span className="scrubber-thumb" />
-          </div>
+      <div className="waveform-section">
+        <WaveformView
+          deckId={deckId}
+          accentColor={accentColor}
+          buffer={currentBuffer}
+          currentTime={currentTime}
+          duration={duration}
+          hotCues={hotCues}
+          onSeek={handleWaveformSeek}
+        />
+        <div className="waveform-time-bar">
+          <span className="mono-time">{formatTime(currentTime)}</span>
+          <span className="mono-time">
+            -{formatTime(Math.max(0, duration - currentTime))}
+          </span>
         </div>
-        <span className="mono-time">{formatTime(duration)}</span>
+      </div>
+
+      <div className="hotcues-grid" role="group" aria-label="Puntos Hot Cue">
+        {([0, 1, 2] as const).map((idx) => {
+          const cueVal = hotCues[idx];
+          const isSet = cueVal !== null;
+          return (
+            <div
+              key={idx}
+              className={`hotcue-slot ${isSet ? `set slot-${idx + 1}` : ""}`}
+            >
+              <button
+                type="button"
+                className="hotcue-trigger"
+                disabled={duration === 0}
+                onClick={() => void handleHotCueTrigger(idx)}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  if (isSet) handleClearHotCue(idx);
+                }}
+                title={
+                  isSet
+                    ? "Saltar al Hot Cue (clic derecho para borrar)"
+                    : "Guardar punto Hot Cue aquí"
+                }
+              >
+                <span className="hotcue-label">CUE {idx + 1}</span>
+                <span className="mono-val">
+                  {isSet ? formatTime(cueVal) : "VACÍO"}
+                </span>
+              </button>
+              {isSet && (
+                <button
+                  type="button"
+                  className="hotcue-clear"
+                  onClick={() => handleClearHotCue(idx)}
+                  aria-label={`Borrar Hot Cue ${idx + 1}`}
+                  title="Borrar Hot Cue"
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+          );
+        })}
       </div>
 
       <div
-        className="mode-pill-bar"
+        className="mode-pill-bar four-cols"
         role="group"
         aria-label="Modo de separación"
       >
         <button
           type="button"
           className={mode === "full" ? "mode-pill active" : "mode-pill"}
-          onClick={() => handleModeChange("full")}
+          onClick={() => void handleModeChange("full")}
         >
-          Pista Completa
+          Completa
         </button>
         <button
           type="button"
           className={mode === "mid-side" ? "mode-pill active" : "mode-pill"}
-          onClick={() => handleModeChange("mid-side")}
+          onClick={() => void handleModeChange("mid-side")}
         >
           Mid-Side
         </button>
         <button
           type="button"
+          className={mode === "ai-2stems" ? "mode-pill active" : "mode-pill"}
+          onClick={() => void handleModeChange("ai-2stems")}
+          disabled={isSeparatingStems}
+        >
+          IA 2-Stems
+        </button>
+        <button
+          type="button"
           className="mode-pill pro-pill"
-          onClick={() => handleModeChange("stems")}
+          onClick={() => void handleModeChange("stems")}
           title={
             hasWebGpu
               ? "Disponible en Desktop Pro (6 Stems)"
               : "Requiere Desktop Pro"
           }
         >
-          IA 6-Stems
-          <span className="pro-tag">PRO</span>
+          6-Stems
+          <span className="pro-tag">Desktop</span>
         </button>
       </div>
 
@@ -422,8 +733,15 @@ export function DeckPanel({
             <p>
               El modo Mid-Side puede no ofrecer la mejor experiencia en todas
               las canciones (especialmente audios en mono o sin panoramización
-              estéreo). Si no te convence el resultado, prueba el 3ª modo (IA
-              2-Steams) o la{" "}
+              estéreo). Si no te convence el resultado, prueba{" "}
+              <button
+                type="button"
+                className="inline-link"
+                onClick={() => void handleModeChange("ai-2stems")}
+              >
+                IA 2-Stems
+              </button>{" "}
+              o la{" "}
               <button
                 type="button"
                 className="inline-link"
@@ -458,7 +776,7 @@ export function DeckPanel({
                 deck.setSideGain(1.2);
               }}
             >
-              Solo Lados (Instrumental)
+              Solo Lados (Guitarras)
             </button>
           </div>
 
@@ -527,6 +845,150 @@ export function DeckPanel({
               }}
             />
           </div>
+        </div>
+      )}
+
+      {mode === "ai-2stems" && (
+        <div className="midside-card">
+          {isSeparatingStems ? (
+            <div className="stem-progress-box">
+              <div className="stem-progress-header">
+                <span className="icon-label">
+                  <Sparkles size={14} className="deck-accent-icon" />
+                  Separando Voz e Instrumental en segundo plano...
+                </span>
+                <span className="mono-val">{separationProgress}%</span>
+              </div>
+              <div className="stem-progress-track">
+                <div
+                  className="stem-progress-fill"
+                  style={{ width: `${separationProgress}%` }}
+                />
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="preset-row">
+                <button
+                  type="button"
+                  className="pill-button small"
+                  onClick={() => handleTwoStemPreset("acapella")}
+                >
+                  Solo Voz (Acapella)
+                </button>
+                <button
+                  type="button"
+                  className="pill-button small"
+                  onClick={() => handleTwoStemPreset("karaoke")}
+                >
+                  Solo Base (Karaoke)
+                </button>
+                <button
+                  type="button"
+                  className="pill-button small"
+                  onClick={() => handleTwoStemPreset("both")}
+                >
+                  Mezcla 100%
+                </button>
+              </div>
+
+              <div className="fader-group">
+                <div className="fader-header">
+                  <span className="icon-label">
+                    <Mic size={13} className="deck-accent-icon" />
+                    Voz (Vocals)
+                  </span>
+                  <div className="fader-meta">
+                    <span className="mono-val">
+                      {Math.round(vocalsState.gain * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      className={`stem-flag-btn ${vocalsState.muted ? "muted" : ""}`}
+                      onClick={() => handleStemMuteToggle("vocals")}
+                      title="Silenciar Voz"
+                    >
+                      M
+                    </button>
+                    <button
+                      type="button"
+                      className={`stem-flag-btn ${vocalsState.solo ? "solo" : ""}`}
+                      onClick={() => handleStemSoloToggle("vocals")}
+                      title="Solo Voz"
+                    >
+                      S
+                    </button>
+                    <button
+                      type="button"
+                      className="reset-dot-btn"
+                      title="Restaurar Voz al 100%"
+                      disabled={vocalsState.gain === 1}
+                      onClick={() => handleStemGainChange("vocals", 1)}
+                    >
+                      <RotateCcw size={11} />
+                    </button>
+                  </div>
+                </div>
+                <DetentSlider
+                  min={0}
+                  max={1.5}
+                  step={0.01}
+                  value={vocalsState.gain}
+                  detentValue={1}
+                  ariaLabel="Vocals stem gain"
+                  onChange={(val) => handleStemGainChange("vocals", val)}
+                />
+              </div>
+
+              <div className="fader-group">
+                <div className="fader-header">
+                  <span className="icon-label">
+                    <Music size={13} className="deck-accent-icon" />
+                    Instrumental (Base)
+                  </span>
+                  <div className="fader-meta">
+                    <span className="mono-val">
+                      {Math.round(instState.gain * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      className={`stem-flag-btn ${instState.muted ? "muted" : ""}`}
+                      onClick={() => handleStemMuteToggle("instrumental")}
+                      title="Silenciar Instrumental"
+                    >
+                      M
+                    </button>
+                    <button
+                      type="button"
+                      className={`stem-flag-btn ${instState.solo ? "solo" : ""}`}
+                      onClick={() => handleStemSoloToggle("instrumental")}
+                      title="Solo Instrumental"
+                    >
+                      S
+                    </button>
+                    <button
+                      type="button"
+                      className="reset-dot-btn"
+                      title="Restaurar Instrumental al 100%"
+                      disabled={instState.gain === 1}
+                      onClick={() => handleStemGainChange("instrumental", 1)}
+                    >
+                      <RotateCcw size={11} />
+                    </button>
+                  </div>
+                </div>
+                <DetentSlider
+                  min={0}
+                  max={1.5}
+                  step={0.01}
+                  value={instState.gain}
+                  detentValue={1}
+                  ariaLabel="Instrumental stem gain"
+                  onChange={(val) => handleStemGainChange("instrumental", val)}
+                />
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -649,6 +1111,24 @@ export function DeckPanel({
             <button
               type="button"
               className="pill-button small"
+              disabled={duration === 0}
+              onClick={() => handlePhaseNudge(-0.025)}
+              title="Atrasar fase 25 milisegundos"
+            >
+              -25ms
+            </button>
+            <button
+              type="button"
+              className="pill-button small"
+              disabled={duration === 0}
+              onClick={() => handlePhaseNudge(0.025)}
+              title="Adelantar fase 25 milisegundos"
+            >
+              +25ms
+            </button>
+            <button
+              type="button"
+              className="pill-button small"
               onClick={() => handleRateChange(1)}
               disabled={playbackRate === 1}
             >
@@ -680,7 +1160,7 @@ export function DeckPanel({
         <div className="transport-cluster">
           <button
             type="button"
-            className="spotify-circle-play"
+            className="deck-circle-play"
             onClick={() => void handlePlayPause()}
             disabled={duration === 0}
             aria-label={isPlaying ? "Pausar" : "Reproducir"}

@@ -2,51 +2,52 @@ export class MidSideProcessor {
   public readonly input: GainNode;
   public readonly output: GainNode;
 
-  private readonly context: AudioContext;
-  private readonly bypassGain: GainNode;
-  private readonly activeGain: GainNode;
+  private readonly context: BaseAudioContext;
   private readonly midGainNode: GainNode;
   private readonly sideGainNode: GainNode;
-  private enabled = false;
 
-  constructor(context: AudioContext) {
+  private enabled = false;
+  private midGainValue = 1;
+  private sideGainValue = 1;
+
+  constructor(context: BaseAudioContext) {
     this.context = context;
     this.input = context.createGain();
     this.output = context.createGain();
 
-    this.bypassGain = context.createGain();
-    this.activeGain = context.createGain();
-    this.activeGain.gain.value = 0;
-
     const splitter = context.createChannelSplitter(2);
     const merger = context.createChannelMerger(2);
 
+    const leftToMid = context.createGain();
+    leftToMid.gain.value = 0.5;
+    const rightToMid = context.createGain();
+    rightToMid.gain.value = 0.5;
+
+    const leftToSide = context.createGain();
+    leftToSide.gain.value = 0.5;
+    const rightToSide = context.createGain();
+    rightToSide.gain.value = -0.5;
+
     const midSum = context.createGain();
-    midSum.gain.value = 0.5;
-
     const sideSum = context.createGain();
-    sideSum.gain.value = 0.5;
-
-    const invertRight = context.createGain();
-    invertRight.gain.value = -1;
-
-    const invertSideOutput = context.createGain();
-    invertSideOutput.gain.value = -1;
 
     this.midGainNode = context.createGain();
     this.sideGainNode = context.createGain();
 
-    this.input.connect(this.bypassGain);
-    this.bypassGain.connect(this.output);
+    const invertSideForRight = context.createGain();
+    invertSideForRight.gain.value = -1;
 
     this.input.connect(splitter);
 
-    splitter.connect(midSum, 0);
-    splitter.connect(midSum, 1);
+    splitter.connect(leftToMid, 0);
+    splitter.connect(rightToMid, 1);
+    leftToMid.connect(midSum);
+    rightToMid.connect(midSum);
 
-    splitter.connect(sideSum, 0);
-    splitter.connect(invertRight, 1);
-    invertRight.connect(sideSum);
+    splitter.connect(leftToSide, 0);
+    splitter.connect(rightToSide, 1);
+    leftToSide.connect(sideSum);
+    rightToSide.connect(sideSum);
 
     midSum.connect(this.midGainNode);
     sideSum.connect(this.sideGainNode);
@@ -55,47 +56,47 @@ export class MidSideProcessor {
     this.midGainNode.connect(merger, 0, 1);
 
     this.sideGainNode.connect(merger, 0, 0);
-    this.sideGainNode.connect(invertSideOutput);
-    invertSideOutput.connect(merger, 0, 1);
+    this.sideGainNode.connect(invertSideForRight);
+    invertSideForRight.connect(merger, 0, 1);
 
-    merger.connect(this.activeGain);
-    this.activeGain.connect(this.output);
+    merger.connect(this.output);
   }
 
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
-    const now = this.context.currentTime;
-    this.bypassGain.gain.setTargetAtTime(enabled ? 0 : 1, now, 0.01);
-    this.activeGain.gain.setTargetAtTime(enabled ? 1 : 0, now, 0.01);
-  }
-
-  public isEnabled(): boolean {
-    return this.enabled;
+    this.applyGains();
   }
 
   public setMidGain(value: number): void {
-    const clamped = Math.max(0, Math.min(1.5, value));
-    this.midGainNode.gain.setTargetAtTime(
-      clamped,
-      this.context.currentTime,
-      0.01,
-    );
-  }
-
-  public getMidGain(): number {
-    return this.midGainNode.gain.value;
+    this.midGainValue = Math.max(0, Math.min(2, value));
+    this.applyGains();
   }
 
   public setSideGain(value: number): void {
-    const clamped = Math.max(0, Math.min(1.5, value));
-    this.sideGainNode.gain.setTargetAtTime(
-      clamped,
-      this.context.currentTime,
-      0.01,
-    );
+    this.sideGainValue = Math.max(0, Math.min(2, value));
+    this.applyGains();
+  }
+
+  public getMidGain(): number {
+    return this.midGainValue;
   }
 
   public getSideGain(): number {
-    return this.sideGainNode.gain.value;
+    return this.sideGainValue;
+  }
+
+  private applyGains(): void {
+    const targetMid = this.enabled ? this.midGainValue : 1;
+    const targetSide = this.enabled ? this.sideGainValue : 1;
+    const now = this.context.currentTime;
+
+    if (now === 0) {
+      this.midGainNode.gain.value = targetMid;
+      this.sideGainNode.gain.value = targetSide;
+      return;
+    }
+
+    this.midGainNode.gain.setTargetAtTime(targetMid, now, 0.01);
+    this.sideGainNode.gain.setTargetAtTime(targetSide, now, 0.01);
   }
 }

@@ -97,6 +97,10 @@ export class DeckEngine {
     this.duration = maxDuration;
   }
 
+  public getBuffers(): StemBuffers {
+    return { ...this.buffers };
+  }
+
   public play(): void {
     if (this.isPlaying || this.duration === 0) return;
 
